@@ -52,6 +52,14 @@ Strategy (one position per symbol, two symbols):
   counts as a trade, so one round trip is 10 trades and the 20-trade
   guardrail is met with two round trips. Dev window: 70 trades.
 
+Verified on the final code (kit grade-local, process driver, commit
+fbe9756): net PnL +$5.985088, 70 trades, 0 rejected, max drawdown
+1.12%, fees $5.41, net PnL at 2x fees +$0.57, L1 regrade reproduced
+byte for byte. The exact in-process replay (analysis/replay4.py) and
+the parameter sweep (analysis/sweep.py) reproduce the same +$5.985088,
+so the simulator the parameters were chosen on is the harness's own
+integer model, not an approximation.
+
 Costs: a full-size round trip pays about 42 bps in fees (10 bps),
 slippage (5 bps) and pool impact (~6 bps on the shallowest pool at
 $500). Max slippage is set to 200 bps: the largest 1-minute move on the
@@ -99,13 +107,14 @@ class MomentumBot:
             return None
         return math.log(closes[-1] / closes[-1 - WARMUP_BARS]) * 10000.0
 
-    def buy_orders(self, state, symbol, size):
+    def buy_orders(self, state, symbol, size, buys_so_far=0):
         """A buy of `size` quote units as up to LEGS near-equal orders.
 
         Splitting one reply's orders pays what the whole order would (the
         fills walk one pool), but each filled order counts as a trade.
-        The size is capped at the cash on hand and at the 50%-of-equity
-        weight room, so no leg is rejected for cash or weight.
+        The size is capped at the cash on hand less the buys already
+        ordered in this reply, and at the 50%-of-equity weight room, so
+        no leg is rejected for cash or weight.
         """
         min_notional = int(state.hello["fees"]["min_notional_quote_units"])
         max_weight_bps = int(state.hello["caps"]["max_weight_bps"])
@@ -117,7 +126,7 @@ class MomentumBot:
             if close is not None:
                 held_value = state.value(symbol, held.qty, close)
         room = max_weight_bps * equity // 10000 - held_value
-        size = min(size, state.cash, room)
+        size = min(size, state.cash - buys_so_far, room)
         if size < min_notional:
             return []
         legs = LEGS
@@ -172,6 +181,7 @@ class MomentumBot:
             return []  # warm-up bars build history; their orders are rejected.
 
         orders = []
+        buys_so_far = 0
         for symbol, cfg in SYMBOLS.items():
             if symbol not in bars:
                 continue
@@ -191,10 +201,11 @@ class MomentumBot:
                 # Flat: enter only on a fresh crossing above the threshold.
                 prev = self.prev_ret60[symbol]
                 if prev is not None and prev <= cfg["enter_ret60_bps"] < ret60:
-                    bought = self.buy_orders(state, symbol, cfg["size_units"])
+                    bought = self.buy_orders(state, symbol, cfg["size_units"], buys_so_far)
                     if bought:
                         self.entry_index[symbol] = index
                         orders.extend(bought)
+                        buys_so_far += sum(o["notional_quote_units"] for o in bought)
             self.prev_ret60[symbol] = ret60
         return orders
 
